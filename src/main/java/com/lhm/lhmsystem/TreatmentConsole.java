@@ -3,6 +3,11 @@ package com.lhm.lhmsystem;
 import com.lhm.lhmsystem.model.*;
 import com.lhm.lhmsystem.bridge.*;
 import java.math.BigDecimal;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -30,10 +35,9 @@ public class TreatmentConsole {
     // Reads one answer and handles the end of console input.
     private String ask(String question) {
         System.out.print(question + " > ");
-        if (!input.hasNextLine()) {
-            throw new NoSuchElementException();
-        }
-        String answer = input.nextLine().trim();
+        String line = System.console() == null ? input.nextLine() : System.console().readLine();
+        if (line == null) throw new NoSuchElementException();
+        String answer = line.trim();
         if (answer.isEmpty()) {
             throw new IllegalArgumentException("Please enter a value.");
         }
@@ -67,12 +71,14 @@ public class TreatmentConsole {
 
     // Shows only options that are available before opening an account.
     public void run() {
-        System.out.println("LHM | Manage Patient Treatment");
-        System.out.println("Fictional data only. Records clear on exit. Fees in GBP.");
+        System.out.println("========================================");
+        System.out.println("    LHM TREATMENT MANAGEMENT SYSTEM");
+        System.out.println("========================================");
+        System.out.println("Welcome to LHM");
         try {
             while (true) {
-                System.out.println("\n1 Register Patient\n2 Login\n0 Exit");
-                String choice = ask("Option");
+                System.out.println("\nMAIN MENU\n1. Register Patient\n2. Login\n0. Exit");
+                String choice = ask("Please select an option");
                 if (choice.equals("0")) return;
                 attempt(() -> {
                     switch (choice) {
@@ -98,31 +104,105 @@ public class TreatmentConsole {
         }
     }
 
-    // Creates a patient record and sets a test PIN for this session.
-    private void register() {
-        String id = ask("New patient ID").toUpperCase(Locale.ROOT);
-        if (staff.containsKey(id) || id.equals("S1") || id.equals("A1")) {
-            throw new IllegalArgumentException("Choose a different patient ID.");
-        }
-        Patient patient = new Patient(id, ask("Name"), ask("Phone"), ask("Email"),
-                LocalDate.parse(ask("Date of birth YYYY-MM-DD")), ask("Gender"),
-                new MedicalRecord("MR-" + id));
-        String pin = ask("Choose a 4-digit test PIN");
-        if (!pin.matches("[0-9]{4}")) {
-            throw new IllegalArgumentException("Use four digits.");
-        }
-        system.registerPatient(patient);
-        pins.put(id, pin);
-        System.out.println("Registered " + id + ". Choose Login to book a visit.");
+    // Generates the next available ID without changing existing accounts.
+    private int nextNumber = 1;
+
+    private String nextPatientID() {
+        String id;
+        do {
+            id = String.format(Locale.ROOT, "PAT%03d", nextNumber++);
+        } while (pins.containsKey(id) || passwords.containsKey(id));
+        return id;
     }
 
+    // Collects personal details before showing the patient's new ID.
+    private void register() {
+        System.out.println("\nPATIENT REGISTRATION");
+        String name = ask("Full name");
+        String phone = ask("Phone number");
+        String email = ask("Email");
+        LocalDate birth = LocalDate.parse(ask("Date of birth (YYYY-MM-DD)"));
+        String gender = ask("Gender");
 
-    // Checks both details before opening any role menu.
+        String id = nextPatientID();
+        System.out.println("\nYour Patient ID is " + id);
+        Password password = createPassword();
+        Patient patient = new Patient(id, name, phone, email, birth, gender,
+                new MedicalRecord("MR-" + id));
+        system.registerPatient(patient);
+        passwords.put(id, password);
+        System.out.println("Registration successful!");
+        System.out.println("Please log in using your Patient ID and password.");
+    }
+
+    // Keeps the same ID and personal details if the passwords do not match.
+    private Password createPassword() {
+        while (true) {
+            String first = readSecret("Create password");
+            if (first.isBlank()) {
+                System.out.println("Please enter a password.");
+            } else if (first.equals(readSecret("Confirm password"))) {
+                return new Password(first);
+            } else {
+                System.out.println("Passwords do not match. Please try again.");
+            }
+        }
+    }
+
+    // Hides typed passwords when a terminal supports it.
+    private String readSecret(String prompt) {
+        java.io.Console terminal = System.console();
+        if (terminal == null) {
+            System.out.print(prompt + " > ");
+            return input.nextLine();
+        }
+        char[] value = terminal.readPassword("%s > ", prompt);
+        if (value == null) throw new NoSuchElementException();
+        try {
+            return new String(value);
+        } finally {
+            Arrays.fill(value, ' ');
+        }
+    }
+
+    // Encapsulation: New accounts keep a private password hash for this session.
+    private final Map<String, Password> passwords = new HashMap<>();
+
+    private static final class Password {
+        private final byte[] salt = new byte[16];
+        private final byte[] hash;
+
+        private Password(String value) {
+            new SecureRandom().nextBytes(salt);
+            hash = derive(value);
+        }
+
+        private boolean matches(String value) {
+            return MessageDigest.isEqual(hash, derive(value));
+        }
+
+        // Uses a different salt for each account.
+        private byte[] derive(String value) {
+            PBEKeySpec spec = new PBEKeySpec(value.toCharArray(), salt, 600_000, 256);
+            try {
+                return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                        .generateSecret(spec).getEncoded();
+            } catch (GeneralSecurityException error) {
+                throw new IllegalStateException("Password processing failed.", error);
+            } finally {
+                spec.clearPassword();
+            }
+        }
+    }
+
+    // Checks a registered patient's password or a sample account's PIN.
     private void login() {
         String id = ask("User ID").toUpperCase(Locale.ROOT);
-        String pin = ask("PIN");
-        if (!pin.equals(pins.get(id))) {
-            System.out.println("Incorrect user ID or PIN.");
+        String secret = readSecret("Password or PIN");
+        Password saved = passwords.get(id);
+        boolean valid = saved == null ? secret.equals(pins.get(id)) : saved.matches(secret);
+        if (!valid) {
+            System.out.println(saved == null ? "Incorrect user ID or PIN." : "Incorrect user ID or password.");
             return;
         }
 
@@ -131,7 +211,7 @@ public class TreatmentConsole {
             practitionerMenu(id);
         } else if (manager.getPersonID().equals(id)) {
             managerList();
-        } else if ("A1".equals(id)) {
+        } else if ("ADM001".equals(id)) {
             adminMenu();
         } else {
             patientMenu(id);
@@ -144,9 +224,9 @@ public class TreatmentConsole {
         try {
             while (true) {
                 System.out.println("\nPATIENT | " + account.getName() + " | " + id);
-                System.out.println("1 Book appointment   2 My Appointments   3 My Courses");
-                System.out.println("4 Medical record     5 Insurance          0 Sign out");
-                String choice = ask("Option");
+                System.out.println("1. Book appointment\n2. My appointments\n3. My courses");
+                System.out.println("4. Medical record\n5. Insurance policies\n0. Sign out");
+                String choice = ask("Please select an option");
                 if (choice.equals("0")) return;
                 attempt(() -> {
                     switch (choice) {
@@ -248,7 +328,7 @@ public class TreatmentConsole {
     private String summary(TreatmentCourse course) {
         return course.getCourseID() + " | " + course.getItems().get(0).getDescription()
                 + " | " + course.getPractitioner().getName() + " | " + course.getStatus()
-                + " | " + course.getDurationDays() + " days | GBP " + course.estimateCost();
+                + " | " + course.getDurationDays() + (course.getDurationDays() == 1 ? " day | GBP " : " days | GBP ") + course.estimateCost();
     }
 
 
@@ -328,8 +408,8 @@ public class TreatmentConsole {
         try {
             while (true) {
                 System.out.println("\nPRACTITIONER | " + clinician.getName());
-                System.out.println("1 Assigned appointments   2 My courses   0 Sign out");
-                String action = ask("Option");
+                System.out.println("1. Assigned appointments\n2. My courses\n0. Sign out");
+                String action = ask("Please select an option");
                 if (action.equals("0")) return;
                 if (action.equals("1")) attempt(this::assignedVisits);
                 else if (action.equals("2")) attempt(this::myCourses);
@@ -424,7 +504,9 @@ public class TreatmentConsole {
     // Keeps policy entry and the manager directory in the admin menu.
     private void adminMenu() {
         while (true) {
-            String action = ask("ADMIN | 1 Add policy, 2 View policies, 3 Site managers, 0 Sign out");
+            System.out.println("\nADMINISTRATOR | Olivia Parker");
+            System.out.println("1. Add policy\n2. View policies\n3. Site managers\n0. Sign out");
+            String action = ask("Please select an option");
             if ("0".equals(action)) return;
             attempt(() -> {
                 if ("3".equals(action)) {
